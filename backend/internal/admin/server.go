@@ -224,6 +224,10 @@ func (s *Server) updateRoute(c *gin.Context) {
 	existing.StripPath = update.StripPath
 	existing.AuthRequired = update.AuthRequired
 	existing.AuthType = update.AuthType
+	existing.RateLimitLimit = update.RateLimitLimit
+	existing.RateLimitWindow = update.RateLimitWindow
+	existing.RequiredRoles = update.RequiredRoles
+	existing.RequiredScopes = update.RequiredScopes
 	existing.UpdatedAt = time.Now()
 
 	if err := s.repo.UpdateRoute(existing); err != nil {
@@ -302,6 +306,8 @@ func (s *Server) updateConsumer(c *gin.Context) {
 	existing.ClientID = update.ClientID
 	existing.ClientSecret = update.ClientSecret
 	existing.IsActive = update.IsActive
+	existing.Roles = update.Roles
+	existing.Scopes = update.Scopes
 	existing.UpdatedAt = time.Now()
 
 	if err := s.repo.UpdateConsumer(existing); err != nil {

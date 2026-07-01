@@ -1,0 +1,117 @@
+version: "3.9"
+
+networks:
+  gateway-net:
+    driver: bridge
+
+volumes:
+  postgres-data:
+
+services:
+  # ── PostgreSQL ─────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: gateway
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    networks:
+      - gateway-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ──────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    networks:
+      - gateway-net
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ── Admin Control Plane ────────────────────────────────────────────
+  admin:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    entrypoint: ["/app/admin"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: "host=postgres user=postgres password=postgres dbname=gateway port=5432 sslmode=disable"
+      REDIS_URL: "redis:6379"
+      JWT_SECRET: "${JWT_SECRET:-super-secret-key-change-me}"
+      LOG_LEVEL: "info"
+    ports:
+      - "8080:8080"
+    networks:
+      - gateway-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/api/v1/services || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Gateway Data Plane (2 replicas for HA) ─────────────────────────
+  gateway:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      admin:
+        condition: service_healthy
+    environment:
+      GATEWAY_PORT: "8000"
+      DATABASE_URL: "host=postgres user=postgres password=postgres dbname=gateway port=5432 sslmode=disable"
+      REDIS_URL: "redis:6379"
+      JWT_SECRET: "${JWT_SECRET:-super-secret-key-change-me}"
+      LOG_LEVEL: "info"
+    ports:
+      - "8000:8000"
+    networks:
+      - gateway-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8000/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Prometheus ─────────────────────────────────────────────────────
+  prometheus:
+    image: prom/prometheus:v2.51.0
+    restart: unless-stopped
+    volumes:
+      - ./configs/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    networks:
+      - gateway-net
+
+  # ── Echo Test Backend (demo upstream service) ──────────────────────
+  echo-backend:
+    image: ealen/echo-server:latest
+    restart: unless-stopped
+    environment:
+      PORT: "3000"
+    ports:
+      - "3000:3000"
+    networks:
+      - gateway-net

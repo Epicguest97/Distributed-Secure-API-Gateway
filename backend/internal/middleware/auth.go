@@ -32,7 +32,8 @@ func NewAuthManager(cfg *config.Config, repo *repository.Repository) *AuthManage
 
 // CustomClaims represents JWT payload claims.
 type CustomClaims struct {
-	Roles []string `json:"roles,omitempty"`
+	Roles  []string `json:"roles,omitempty"`
+	Scopes []string `json:"scopes,omitempty"`
 	jwt.RegisteredClaims
 }
 

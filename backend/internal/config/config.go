@@ -12,6 +12,7 @@ type Config struct {
 	LogLevel    string
 	DatabaseDSN string
 	JWTSecret   string
+	RedisURL    string
 }
 
 // Load reads configuration from environment variables with sensible defaults.
@@ -41,11 +42,17 @@ func Load() *Config {
 		jwtSecret = s
 	}
 
+	redisURL := "localhost:6379"
+	if r := os.Getenv("REDIS_URL"); r != "" {
+		redisURL = r
+	}
+
 	return &Config{
 		GatewayPort: port,
 		UpstreamURL: upstream,
 		LogLevel:    logLevel,
 		DatabaseDSN: dsn,
 		JWTSecret:   jwtSecret,
+		RedisURL:    redisURL,
 	}
 }

@@ -1,21 +1,34 @@
 package gateway
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/redis/go-redis/v9"
 
 	"github.com/mehul/distributed-api-gateway/internal/config"
+	"github.com/mehul/distributed-api-gateway/internal/logger"
+	"github.com/mehul/distributed-api-gateway/internal/metrics"
 	"github.com/mehul/distributed-api-gateway/internal/middleware"
 	"github.com/mehul/distributed-api-gateway/internal/models"
+	"github.com/mehul/distributed-api-gateway/internal/pkg/cache"
+	"github.com/mehul/distributed-api-gateway/internal/pkg/limiter"
 	"github.com/mehul/distributed-api-gateway/internal/pkg/proxy"
+	"github.com/mehul/distributed-api-gateway/internal/pkg/rbac"
 	"github.com/mehul/distributed-api-gateway/internal/repository"
 )
 
-// Engine orchestrates the gateway's server lifecycles, routing, and proxies.
+// Engine orchestrates the full gateway request lifecycle.
 type Engine struct {
 	config       *config.Config
 	repo         *repository.Repository
@@ -23,108 +36,227 @@ type Engine struct {
 	proxyCache   map[string]*proxy.ReverseProxy
 	proxyCacheMu sync.RWMutex
 	auth         *middleware.AuthManager
+	limiter      limiter.RateLimiter
+	respCache    cache.ResponseCache
+	accessLogger *logger.Logger
 }
 
-// NewEngine initializes a new Gateway engine.
+// NewEngine initializes all gateway dependencies.
 func NewEngine(cfg *config.Config, repo *repository.Repository) (*Engine, error) {
+	var rLimit limiter.RateLimiter
+	var respCache cache.ResponseCache
+
+	if cfg.RedisURL != "" {
+		rClient := redis.NewClient(&redis.Options{
+			Addr:        cfg.RedisURL,
+			DialTimeout: 2 * time.Second,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if err := rClient.Ping(ctx).Err(); err == nil {
+			log.Printf("Connected to Redis at %s. Distributed rate limiting and caching active.", cfg.RedisURL)
+			rLimit = limiter.NewRedisRateLimiter(rClient)
+			respCache = cache.NewRedisResponseCache(rClient)
+		} else {
+			log.Printf("Warning: Redis failed (%v). Falling back to in-memory.", err)
+			rLimit = limiter.NewInMemoryRateLimiter()
+			respCache = cache.NewInMemoryResponseCache()
+		}
+	} else {
+		log.Println("RedisURL not configured. Local in-memory rate limiting and caching active.")
+		rLimit = limiter.NewInMemoryRateLimiter()
+		respCache = cache.NewInMemoryResponseCache()
+	}
+
 	return &Engine{
-		config:     cfg,
-		repo:       repo,
-		router:     NewRouter(),
-		proxyCache: make(map[string]*proxy.ReverseProxy),
-		auth:       middleware.NewAuthManager(cfg, repo),
+		config:       cfg,
+		repo:         repo,
+		router:       NewRouter(),
+		proxyCache:   make(map[string]*proxy.ReverseProxy),
+		auth:         middleware.NewAuthManager(cfg, repo),
+		limiter:      rLimit,
+		respCache:    respCache,
+		accessLogger: logger.New(nil), // writes to stdout
 	}, nil
 }
 
-// GetRouter returns the engine's internal router (useful for configuration updates).
-func (e *Engine) GetRouter() *Router {
-	return e.router
-}
+func (e *Engine) GetRouter() *Router { return e.router }
 
-// getOrCreateProxy retrieves or instantiates a reverse proxy for the given service.
 func (e *Engine) getOrCreateProxy(svc *models.Service) (*proxy.ReverseProxy, error) {
 	e.proxyCacheMu.RLock()
 	prx, exists := e.proxyCache[svc.ID]
 	e.proxyCacheMu.RUnlock()
-
 	if exists {
 		return prx, nil
 	}
-
 	e.proxyCacheMu.Lock()
 	defer e.proxyCacheMu.Unlock()
-
-	// Double check
 	if prx, exists = e.proxyCache[svc.ID]; exists {
 		return prx, nil
 	}
-
-	// Format upstream target URL
 	targetURL := fmt.Sprintf("%s://%s:%d", svc.Protocol, svc.Host, svc.Port)
 	prx, err := proxy.NewReverseProxy(targetURL)
 	if err != nil {
 		return nil, err
 	}
-
 	e.proxyCache[svc.ID] = prx
 	return prx, nil
 }
 
-// ServeHTTP handles all incoming gateway requests.
 func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	// 1. Diagnostic endpoints
+	// Track active connections
+	metrics.ActiveConnections.Inc()
+	defer metrics.ActiveConnections.Dec()
+
+	start := time.Now()
+
+	// Assign / propagate request ID
+	reqID := r.Header.Get("X-Request-ID")
+	if reqID == "" {
+		reqID = uuid.New().String()
+	}
+	r.Header.Set("X-Request-ID", reqID)
+	w.Header().Set("X-Request-ID", reqID)
+
+	// Diagnostics endpoints — no metrics/logging overhead
 	switch r.URL.Path {
 	case "/healthz":
-		e.handleHealthz(w, r)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy"}`))
 		return
 	case "/ping":
-		e.handlePing(w, r)
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("pong"))
+		return
+	case "/metrics":
+		promhttp.Handler().ServeHTTP(w, r)
 		return
 	}
 
-	// 2. Dynamic Route matching
+	// Wrap ResponseWriter to capture status code for metrics/logging
+	rec := newResponseRecorder(w)
+	routeName := ""
+	serviceName := ""
+	cacheResult := ""
+
+	defer func() {
+		latencyMs := time.Since(start).Milliseconds()
+		status := strconv.Itoa(rec.status)
+
+		// Prometheus metrics
+		metrics.RequestsTotal.WithLabelValues(r.Method, routeName, status).Inc()
+		metrics.RequestDuration.WithLabelValues(r.Method, routeName).Observe(time.Since(start).Seconds())
+
+		// Structured access log
+		ip := r.RemoteAddr
+		if idx := strings.LastIndex(ip, ":"); idx != -1 {
+			ip = ip[:idx]
+		}
+		e.accessLogger.Log(&logger.AccessLog{
+			RequestID:   reqID,
+			ClientIP:    ip,
+			Method:      r.Method,
+			Path:        r.URL.Path,
+			StatusCode:  rec.status,
+			LatencyMS:   latencyMs,
+			Route:       routeName,
+			Service:     serviceName,
+			UserAgent:   r.UserAgent(),
+			CacheResult: cacheResult,
+		})
+	}()
+
+	// Route match
 	rt, svc, matched := e.router.Match(r)
 	if !matched {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_, _ = w.Write([]byte(`{"error":"No matching route found"}`))
+		writeJSON(rec, http.StatusNotFound, `{"error":"No matching route found"}`)
 		return
 	}
+	routeName = rt.Name
+	serviceName = svc.Name
 
-	// 3. Authentication Checks
+	// Auth + RBAC
+	var clientRoles, clientScopes []string
 	if rt.AuthRequired {
 		switch strings.ToLower(rt.AuthType) {
 		case "jwt":
 			claims, err := e.auth.ValidateJWTRequest(r)
 			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"error":"Unauthorized: %s"}`, err.Error())))
+				writeJSON(rec, http.StatusUnauthorized, fmt.Sprintf(`{"error":"Unauthorized: %s"}`, err.Error()))
 				return
 			}
-			// Inject identity contexts
+			clientRoles, clientScopes = claims.Roles, claims.Scopes
 			r.Header.Set("X-User-ID", claims.Subject)
 			r.Header.Set("X-User-Issuer", claims.Issuer)
 			r.Header.Set("X-User-Roles", strings.Join(claims.Roles, ","))
+			r.Header.Set("X-User-Scopes", strings.Join(claims.Scopes, ","))
 		case "apikey":
 			consumer, err := e.auth.ValidateAPIKeyRequest(r)
 			if err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"error":"Unauthorized: %s"}`, err.Error())))
+				writeJSON(rec, http.StatusUnauthorized, fmt.Sprintf(`{"error":"Unauthorized: %s"}`, err.Error()))
 				return
 			}
-			// Inject consumer contexts
+			clientRoles, clientScopes = consumer.Roles, consumer.Scopes
 			r.Header.Set("X-Consumer-ID", consumer.ID)
 			r.Header.Set("X-Consumer-Name", consumer.Name)
 		}
+		if !rbac.Authorize(clientRoles, rt.RequiredRoles, clientScopes, rt.RequiredScopes) {
+			writeJSON(rec, http.StatusForbidden, `{"error":"Forbidden: Insufficient roles or scopes"}`)
+			return
+		}
 	}
 
-	// 4. Path stripping (if enabled on route)
+	// Rate limiting
+	if rt.RateLimitLimit > 0 && rt.RateLimitWindow > 0 {
+		limitKey := e.buildRateLimitKey(r, rt)
+		ctx, cancel := context.WithTimeout(r.Context(), 1*time.Second)
+		defer cancel()
+		allowed, current, err := e.limiter.Allow(ctx, limitKey, rt.RateLimitLimit, time.Duration(rt.RateLimitWindow)*time.Second)
+		if err != nil {
+			log.Printf("Rate limiter error: %v", err)
+		} else if !allowed {
+			metrics.RateLimitExceeded.WithLabelValues(rt.Name).Inc()
+			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rt.RateLimitLimit))
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", strconv.Itoa(rt.RateLimitWindow))
+			writeJSON(rec, http.StatusTooManyRequests, `{"error":"Too Many Requests: Rate limit exceeded"}`)
+			return
+		} else {
+			w.Header().Set("X-RateLimit-Limit", strconv.Itoa(rt.RateLimitLimit))
+			w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(rt.RateLimitLimit-current))
+		}
+	}
+
+	// Cache lookup
+	cacheKey := ""
+	if rt.CacheTTL > 0 && cache.IsCacheable(r) && !cache.ShouldBypass(r) {
+		cacheKey = cache.BuildCacheKey(r)
+		ctx, cancel := context.WithTimeout(r.Context(), 500*time.Millisecond)
+		defer cancel()
+		if cached, ok := e.respCache.Get(ctx, cacheKey); ok {
+			cacheResult = "HIT"
+			metrics.CacheHits.WithLabelValues(rt.Name, "hit").Inc()
+			for k, vals := range cached.Headers {
+				for _, v := range vals {
+					w.Header().Add(k, v)
+				}
+			}
+			w.Header().Set("X-Cache", "HIT")
+			rec.WriteHeader(cached.StatusCode)
+			_, _ = rec.ResponseWriter.Write(cached.Body)
+			return
+		}
+		cacheResult = "MISS"
+		metrics.CacheHits.WithLabelValues(rt.Name, "miss").Inc()
+		w.Header().Set("X-Cache", "MISS")
+	}
+
+	// Path stripping
 	if rt.StripPath {
 		matchedPrefix := ""
 		for _, p := range rt.Paths {
-			// Select the longest matched prefix in the route matching the request path
 			if p == "/" || r.URL.Path == p || strings.HasPrefix(r.URL.Path, p+"/") {
 				if len(p) > len(matchedPrefix) {
 					matchedPrefix = p
@@ -139,34 +271,92 @@ func (e *Engine) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 5. Retrieve or create reverse proxy for target service
+	// Reverse proxy
 	prx, err := e.getOrCreateProxy(svc)
 	if err != nil {
-		log.Printf("Failed to resolve proxy for service %s: %v", svc.Name, err)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte(`{"error":"Gateway configuration error"}`))
+		log.Printf("Proxy error for service %s: %v", svc.Name, err)
+		writeJSON(rec, http.StatusInternalServerError, `{"error":"Gateway configuration error"}`)
 		return
 	}
 
-	// 6. Forward request to backend service
-	prx.ServeHTTP(w, r)
+	if cacheKey != "" {
+		// Capture for caching
+		capRec := newResponseRecorder(w)
+		prx.ServeHTTP(capRec, r)
+		rec.status = capRec.status
+		if capRec.status >= 200 && capRec.status < 400 {
+			cached := &cache.CachedResponse{
+				StatusCode: capRec.status,
+				Headers:    capRec.header,
+				Body:       capRec.body.Bytes(),
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer cancel()
+			if err := e.respCache.Set(ctx, cacheKey, cached, time.Duration(rt.CacheTTL)*time.Second); err != nil {
+				log.Printf("Cache store error: %v", err)
+			}
+		}
+	} else {
+		prx.ServeHTTP(rec, r)
+	}
 }
 
-func (e *Engine) handleHealthz(w http.ResponseWriter, r *http.Request) {
+func (e *Engine) buildRateLimitKey(r *http.Request, rt *models.Route) string {
+	if rt.AuthRequired {
+		if strings.ToLower(rt.AuthType) == "jwt" {
+			return "user:" + r.Header.Get("X-User-ID") + ":" + rt.ID
+		}
+		return "consumer:" + r.Header.Get("X-Consumer-ID") + ":" + rt.ID
+	}
+	ip := r.RemoteAddr
+	if idx := strings.LastIndex(ip, ":"); idx != -1 {
+		ip = ip[:idx]
+	}
+	return "ip:" + ip + ":" + rt.ID
+}
+
+func writeJSON(w http.ResponseWriter, status int, body string) {
 	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(`{"status":"healthy"}`))
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte(body))
 }
 
-func (e *Engine) handlePing(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/plain")
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte("pong"))
+// responseRecorder captures status code and body for caching and metrics.
+type responseRecorder struct {
+	http.ResponseWriter
+	status int
+	header http.Header
+	body   bytes.Buffer
 }
 
-// Start runs the HTTP server listening on the configured port.
+func newResponseRecorder(w http.ResponseWriter) *responseRecorder {
+	return &responseRecorder{
+		ResponseWriter: w,
+		status:         http.StatusOK,
+		header:         make(http.Header),
+	}
+}
+
+func (r *responseRecorder) Header() http.Header { return r.ResponseWriter.Header() }
+
+func (r *responseRecorder) WriteHeader(status int) {
+	r.status = status
+	for k, v := range r.ResponseWriter.Header() {
+		r.header[k] = v
+	}
+	r.ResponseWriter.WriteHeader(status)
+}
+
+func (r *responseRecorder) Write(b []byte) (int, error) {
+	r.body.Write(b)
+	return r.ResponseWriter.Write(b)
+}
+
+var _ io.Writer = (*responseRecorder)(nil)
+
+// Start runs the HTTP server.
 func (e *Engine) Start() error {
 	addr := ":" + strconv.Itoa(e.config.GatewayPort)
-	log.Printf("Gateway starting on %s, default fallback upstream: %s", addr, e.config.UpstreamURL)
+	log.Printf("Gateway starting on %s", addr)
 	return http.ListenAndServe(addr, e)
 }
